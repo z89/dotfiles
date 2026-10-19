@@ -14,6 +14,21 @@ export SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-$run/ssh-agent.socket}"
 blob=$(cut -d' ' -f2 "$key.pub" 2>/dev/null) && [ -n "$blob" ] || exit 1
 loaded() { ssh-add -L 2>/dev/null | grep -qF "$blob"; }
 loaded && exit 0
+# an ssh run with BatchMode=yes (background tools, such as a headless claude session checking
+# GitHub at login) must never ask, so it gets no window and fails the way it expects to.
+batch() {
+    local p=$PPID i
+    for i in 1 2 3; do
+        [ "${p:-0}" -gt 1 ] || return 1
+        if [ "$(cat /proc/$p/comm 2>/dev/null)" = ssh ]; then
+            tr '\0' '\n' </proc/$p/cmdline 2>/dev/null | grep -qiE '^(-o *)?batchmode[= ]+yes$'
+            return
+        fi
+        p=$(awk '/^PPid:/{print $2}' /proc/$p/status 2>/dev/null)
+    done
+    return 1
+}
+batch && exit 1
 exec 9>"$run/ssh-unlock.lock"
 flock 9
 loaded && exit 0

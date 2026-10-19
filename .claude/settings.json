@@ -1,5 +1,8 @@
 {
   "cleanupPeriodDays": 36500,
+  "env": {
+    "CLAUDE_CODE_SCROLL_SPEED": "3"
+  },
   "attribution": {
     "commit": "",
     "pr": ""
@@ -597,19 +600,40 @@
   "feedbackDrafts": "off",
   "modelSettings": {
     "claude-fable-5": {
-      "effortLevel": "high"
+      "effortLevel": "high",
+      "autoCompactWindow": "auto"
     },
     "claude-fable-5-1": {
-      "effortLevel": "high"
+      "effortLevel": "high",
+      "autoCompactWindow": "auto"
     },
     "claude-opus-5": {
-      "effortLevel": "medium"
+      "effortLevel": "medium",
+      "autoCompactWindow": "auto"
     },
     "claude-sonnet-5": {
-      "effortLevel": "xhigh"
+      "effortLevel": "xhigh",
+      "autoCompactWindow": "auto"
     },
     "claude-opus-5-5": {
-      "effortLevel": "high"
+      "effortLevel": "high",
+      "autoCompactWindow": "auto"
+    },
+    "claude-fable-5-2": {
+      "effortLevel": "high",
+      "autoCompactWindow": "auto"
+    },
+    "claude-sonnet-5-5": {
+      "autoCompactWindow": "auto"
+    },
+    "claude-haiku-5-5": {
+      "autoCompactWindow": "auto"
+    },
+    "claude-opus-4-8": {
+      "autoCompactWindow": "auto"
+    },
+    "claude-opus-4-7": {
+      "autoCompactWindow": "auto"
     }
   },
   "autoCompactWindow": 300000,
@@ -620,6 +644,7 @@
   "precomputeCompactionEnabled": true,
   "switchModelsOnFlag": false,
   "autoContinueAtUsageLimit": true,
+  "wheelScrollAccelerationEnabled": false,
   "inputNeededNotifEnabled": true,
   "agentPushNotifEnabled": true
 }

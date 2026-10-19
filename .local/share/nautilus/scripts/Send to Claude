@@ -21,4 +21,5 @@ for f in "$@"; do
   q="$q&$k=$(enc "$f")"
 done
 [ -n "$q" ] || exit 0
+cd / || exit 0
 exec '/usr/lib/claude-desktop/claude-desktop' "claude://cowork/new?source=services$q"
