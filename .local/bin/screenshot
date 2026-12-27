@@ -8,6 +8,7 @@
 #   screenshot --geometry "x,y wxh"   non-interactive (tests/scripts)
 set -euo pipefail
 dir=~/Pictures/Screenshots
+mkdir -p "$dir"
 file="$dir/$(date +%Y-%m-%d_%H-%M-%S).png"
 mode="${1:-area}"; geom=""
 

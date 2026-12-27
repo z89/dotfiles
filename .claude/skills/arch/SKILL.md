@@ -82,7 +82,7 @@ PNPM_HOME=~/.local/share/pnpm
 ## Git / GitHub Identity
 
 - **Name:** z89
-- **Email:** z89@matix.com.au
+- **Email:** 30657227+z89@users.noreply.github.com
 - **GitHub account:** z89
 - **SSH keys:** `~/.ssh/id_ed25519` signs commits, `~/.ssh/z89_desktop_ed25519` authenticates to GitHub. Both load on first use into ssh-agent at `/run/user/1000/ssh-agent.socket` through `ssh-unlock` (a passphrase window), stay 4h, and are cleared on lock or suspend by `ssh-lock-wipe.service`
 - Before any git operation, follow `~/.claude/skills/commit/SKILL.md`

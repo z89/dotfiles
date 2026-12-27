@@ -1,9 +1,9 @@
 [init]
 	defaultBranch = main
 [user]
-	email = z89@matix.com.au
+	email = 30657227+z89@users.noreply.github.com
 	name = z89
-	signingkey = ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILRTVDDE+UwRXLllpQF7Covc+aDlAusJ3y7uoVX7i/EA z89@matix.com.au
+	signingkey = ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILRTVDDE+UwRXLllpQF7Covc+aDlAusJ3y7uoVX7i/EA
 [filter "lfs"]
 	required = true
 	clean = git-lfs clean -- %f
@@ -25,3 +25,8 @@
 [credential "https://gist.github.com"]
 	helper = 
 	helper = !/usr/bin/gh auth git-credential
+# work repos only, the file is not tracked
+[includeIf "hasconfig:remote.*.url:git@github.com:matixau/**"]
+	path = ~/.config/git/matixau
+[includeIf "hasconfig:remote.*.url:https://github.com/matixau/**"]
+	path = ~/.config/git/matixau

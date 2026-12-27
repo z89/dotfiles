@@ -97,6 +97,9 @@ application/wps-office.wpso=wps-office-prometheus.desktop
 application/wps-office.wpt=wps-office-prometheus.desktop
 x-scheme-handler/ton=userapp-Telegram Desktop-9E0MY3.desktop
 x-scheme-handler/rpi-imager=com.raspberrypi.rpi-imager-uri-handler.desktop
+application/pdf=chromium.desktop
+image/heic=org.gnome.Loupe.desktop
+image/heif=org.gnome.Loupe.desktop
 
 [Added Associations]
 video/mp4=vlc.desktop;
@@ -120,3 +123,4 @@ application/wps-office.dotx=wps-office-prometheus.desktop;
 application/wps-office.wpss=wps-office-prometheus.desktop;
 application/wps-office.wpso=wps-office-prometheus.desktop;
 x-scheme-handler/ton=userapp-Telegram Desktop-9E0MY3.desktop;
+application/pdf=wps-office-pdf.desktop;chromium.desktop;
