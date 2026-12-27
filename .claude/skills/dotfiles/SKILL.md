@@ -61,6 +61,8 @@ git add .claude/skills/<name>/SKILL.md
 
 This is a **public repository**. Every line committed is visible to anyone on the internet. Treat every staged change as if it will be read by strangers.
 
+`repo-guard` scans every commit and push and stops the clear cases. It does not replace this check.
+
 **Before every commit, scan all staged content for leaks:**
 
 1. Run `git diff --cached` (full diff, not just filenames) and read every added/modified line

@@ -5,6 +5,31 @@
 Whenever you are about to perform any git or GitHub operation (commit, push, branch, PR, tag, init, etc.), first read and strictly follow:
 ~/.claude/skills/commit/SKILL.md
 
+## Privacy Before Every Commit, Push or Publish
+
+One scanner, `~/.local/bin/repo-guard`, checks every commit and push in every repository on
+this machine through the `hook.repo-guard-*` entries in `~/.gitconfig`. `~/.local/bin/gh` is
+the same program and checks `gh` commands that write text or files, or that make a repository
+public. Its settings and private word lists are in `~/.config/repo-guard` and never go into a
+repository.
+
+- In every repository it stops keys, tokens, passwords, credential files and attribution lines.
+- In a public repository, or one it cannot look up, it also stops personal details (names,
+  email and network addresses, phone numbers, coordinates, home paths, private words), photo
+  metadata, a commit email that is not the noreply one, and any picture or PDF that nobody
+  has looked at.
+- It does not replace reading. Read everything that is about to go in, and remove or replace
+  personal or sensitive information before staging it. Never paste a log from a real machine
+  without cleaning it.
+- When it stops something, fix the file. Never use `--no-verify`, `/usr/bin/gh`, another git
+  config or a changed hook entry to get past it. For a false alarm, show the user the line and
+  add an allow rule only after they agree.
+- Open every drawing, picture and PDF page before running `repo-guard reviewed FILE`. A photo
+  shows no person, screen, label, room or reflection, and the user approves that exact file.
+- If something private is already in a public repository, stop and tell the user. Deleting it
+  in a new commit does not remove it from the history.
+- If `repo-guard status` does not say it is active, do not commit or push, and tell the user.
+
 ## Infrastructure Commands
 
 Never run a terraform/tofu/terragrunt command that changes infrastructure, rewrites state,
