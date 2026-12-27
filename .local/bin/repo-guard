@@ -1,0 +1,958 @@
+#!/usr/bin/env python3
+"""repo-guard, the one scanner for everything that leaves this machine through git or gh.
+
+  repo-guard hook EVENT [ARGS]   called by git for pre-commit, pre-merge-commit, commit-msg, pre-push
+  repo-guard gh ARGS             check a gh command, then run it (~/.local/bin/gh links here)
+  repo-guard history             check every commit of this repository with the public rules
+  repo-guard reviewed FILE...    record that these pictures or PDFs have been looked at
+  repo-guard status              show what applies in this repository
+
+git runs it through the hook.repo-guard-* entries in ~/.gitconfig, beside a repository's own hooks.
+
+Every repository: keys, tokens, passwords, credential files, attribution lines.
+Public repositories (or unknown ones), also: personal details, private words, photo metadata,
+pictures nobody has looked at, the commit email. A private repository gets a note for those.
+
+Private settings and word lists stay out of every repository, in ~/.config/repo-guard.
+It fails closed. A missing tool, an unreadable setting or a crash stops the command.
+"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import zlib
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(HOME, ".config/repo-guard")
+CACHE = os.path.join(HOME, ".cache/repo-guard")
+GH = "/usr/bin/gh"
+MAX = 50 * 1024 * 1024
+ZERO = re.compile(r"0+$")
+
+# ---------------------------------------------------------------- rules for every repository
+
+KEYS = [(w, re.compile(r)) for w, r in (
+    ("private key", r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----"),
+    ("AWS key id", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ("GitHub token", r"\bgh[pousr]_[0-9A-Za-z]{36,}\b|\bgithub_pat_[0-9A-Za-z_]{22,}\b"),
+    ("Slack token", r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
+    ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}"),
+    ("Anthropic key", r"\bsk-ant-[0-9A-Za-z_-]{20,}"),
+    ("OpenAI key", r"\bsk-(?:proj-)?[0-9A-Za-z_-]{32,}"),
+    ("JWT", r"\beyJ[0-9A-Za-z_-]{10,}\.eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}"),
+)]
+KEYSB = [(w, re.compile(r.pattern.encode())) for w, r in KEYS]
+URLCRED = re.compile(r"\b[a-z][a-z0-9+.-]{0,15}://([^\s:@/'\"]*):([^\s@/'\"]+)@([^\s/:'\"]+)", re.I)
+URLTOKEN = re.compile(r"://([0-9A-Za-z_-]{20,})@[\w.-]+")
+NAMES = r"(?:api[_-]?key|secret[_-]?key|secret|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|passphrase|private[_-]?key|bearer)"
+NAMED = re.compile(NAMES, re.I)
+TESTFILE = re.compile(r"(?:^|/)(?:tests?|testdata|fixtures|__tests__|__mocks__)/|(?:^|/)test_[^/]*$|[._-](?:test|spec)\.[^/]*$", re.I)
+CODEFILE = re.compile(r"\.(?:py|go|m?js|cjs|jsx|tsx?|rs|c|h|cc|cpp|hpp|java|kt|swift|rb|php|cs|lua|qml|dart|scala|zig|vue|svelte|css|scss|html?|ipynb|nix|tf|hcl|jsonc?|svg)$", re.I)
+QUOTED = re.compile(r"(?i)" + NAMES + r"[\"']?\s*(?::=|=>|[:=])\s*([\"'])([^\"'\s]{12,})\1")
+PLAIN = re.compile(r"(?i)(?:^|[\s`*(?&])[\w.-]*" + NAMES + r"[`*]*\s*[:=]\s*`?([^\s\"'`#&]{12,})")
+PLACEHOLDER = re.compile(r"(?i)your|example|change.?me|placeholder|redacted|not.?a.?real|insecure|x{4}|\*{3}|\.{3}|<|\{|%\(|^%[sdv]|^\$|(?-i:\$[A-Z_]{2,})|^[/~.]|://|^arn:|^ref:|^op:|secretsmanager|ssm:"
+                         r"|(?<![a-z])(?:test|fake|sample|dummy|s3cret)(?:(?![a-z])|[-_]?(?:pass|pw|secret|key|token|user|value))")
+FILES = [(w, re.compile(r, re.I)) for w, r in (
+    ("env file", r"(^|/)(?!\S*\.(?:example|sample|template|dist|defaults)$)(?:\.env(?:\.[\w.-]+)?|[\w.-]+\.env)$"),
+    ("key file", r"\.(pem|key|p12|pfx|kdbx|ovpn)$|(^|/)id_(rsa|dsa|ecdsa|ed25519)$"),
+    ("credentials file", r"(^|/)(credentials(\.json)?|(token|auth)\.json|secrets?\.(ya?ml|json|toml|env)|settings\.local\.json|\.npmrc|\.pgpass|\.netrc|\.git-credentials)$"),
+    ("shell history", r"(^|/)\.(bash|zsh)_history$"),
+)]
+TRAILER = re.compile(r"^\W*(?:co-authored-by|signed-off-by|requested-by|assisted-by|generated[- ](?:by|with))\b", re.I)
+AITRAILER = re.compile(r"claude\.(?:ai|com)/(?:code|claude-code)\b|noreply@anthropic\.com|^\W*claude-session\b", re.I)
+
+# ---------------------------------------------------------------- rules for public repositories
+
+HOMEPATH = re.compile(r"(?:/home|/Users)/(?!user\b|users\b|username\b|you\b|me\b|pi\b|runner\b|linuxbrew\b|alice\b|bob\b|name\b)[a-zA-Z][\w-]*")
+EMAIL = re.compile(r"(?<![\w.+/-])[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.(?!service\b|socket\b|timer\b|target\b|local\b|example\b|test\b|invalid\b|png\b|jpe?g\b|svg\b|webp\b|gif\b|css\b|m?js\b|tsx?\b|json\b)[a-z]{2,}\b", re.I)
+EMAILOK = re.compile(r"(?i)^(?:git@(?:[\w-]+\.)*(?:github|gitlab)\.com|(?:[\w.+-]*)no-?reply@.*|.*@users\.noreply\.github\.com|.*@(?:[\w-]+\.)*example\.(?:com|org|net)|aur@aur\.archlinux\.org|[^@]*@(?:openssh|libssh|lysator\.liu)\.(?:com|org|se))$")
+MAC = re.compile(r"(?<![0-9a-f:])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![0-9a-f:])", re.I)
+MACOK = re.compile(r"(?i)^(?:(..):(?:\1:){4}\1|aa:bb:cc.*|00:11:22.*|12:34:56.*|11:22:33.*|de:ad:be.*)$")
+ADDR = re.compile(r"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}(?![\d.]*\d)")
+ADDROK = re.compile(r"^(?:10\.0\.0\.\d+|10\.1\.2\.3|192\.168\.1\.20|192\.168\.[01]\.0|10\.0\.0\.0|172\.16\.0\.0|100\.64\.0\.0|192\.168\.0\.1)$")
+PERSONAL = [
+    ("home path", HOMEPATH, None),
+    ("email", EMAIL, EMAILOK),
+    ("MAC address", MAC, MACOK),
+    ("private address", ADDR, ADDROK),
+    ("tailnet name", re.compile(r"\b[\w-]+\.ts\.net\b"), None),
+    ("coordinates", re.compile(r"(?<![\d.])-?\d{1,2}\.\d{4,}\s*,\s*-?\d{2,3}\.\d{4,}(?![\d.])"), None),
+    ("phone number", re.compile(r"(?<![\d.])(?:\+61[ -]?4?|04)\d{2}[ -]?\d{3}[ -]?\d{3}(?![\d.])"), None),
+]
+BADFILE = re.compile(r"\.(heic|pcap(ng)?|sqlite3?|db|eml|mbox)$", re.I)
+STRICTFILE = re.compile(r"\.(xlsx?|docx?|ods|odt|jpe?g|tiff?|zip|7z|tgz|gz|bundle|log)$", re.I)
+META = ((b"Exif\0\0", "camera data"), (b"eXIf", "camera data"), (b"<x:xmpmeta", "photo metadata"),
+        (b"Apple iOS", "camera data"), (b"GPSLatitude", "location"), (b"\xa9xyz", "video location"),
+        (b"com.apple.quicktime.location", "video location"), (b"Photoshop 3.0\0", "photo metadata"))
+PNGOK = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"pHYs", b"gAMA", b"sRGB", b"cHRM", b"bKGD", b"sBIT",
+         b"iCCP", b"cICP", b"acTL", b"fcTL", b"fdAT", b"hIST", b"sPLT"}
+
+
+class Stop(Exception):
+    pass
+
+
+def run(*cmd, data=None, ok=(0,), env=None):
+    try:
+        p = subprocess.run(cmd, capture_output=True, env=env, **({"stdin": subprocess.DEVNULL} if data is None else {"input": data}))
+    except FileNotFoundError:
+        raise Stop(f"{cmd[0]} is not installed") from None
+    if p.returncode not in ok:
+        raise Stop(f"{' '.join(cmd[:3])} failed: {p.stderr.decode('utf8', 'replace').strip()[-200:]}")
+    return p.stdout
+
+
+def git(*a, **k):
+    return run("git", *a, **k)
+
+
+def quiet(*cmd):
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def txt(b):
+    return b.decode("utf8", "replace")
+
+
+# ---------------------------------------------------------------- settings and repository level
+
+def settings():
+    try:
+        with open(os.path.join(CONF, "config.toml"), "rb") as f:
+            return tomllib.load(f)
+    except FileNotFoundError:
+        raise Stop(f"{CONF}/config.toml is missing") from None
+    except tomllib.TOMLDecodeError as e:
+        raise Stop(f"{CONF}/config.toml: {e}") from None
+
+
+def words(names):
+    out = []
+    for n in names:
+        try:
+            with open(os.path.join(CONF, n)) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            raise Stop(f"word list {CONF}/{n} is missing") from None
+        for w in lines:
+            if w.strip() and not w.startswith("#"):
+                try:
+                    out.append(re.compile(w.strip(), re.I))
+                except re.error as e:
+                    raise Stop(f"word list {n}: {w.strip()}: {e}") from None
+    return out
+
+
+def slug(url):
+    """owner/name of a GitHub URL, '' for a folder on this machine, None for any other host."""
+    url = url.strip()
+    if url.startswith(("/", ".", "~", "file://")) or not re.search(r"[:]", url):
+        return ""
+    m = re.match(r"(?:\w+(?:\+\w+)?://)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/]+([^/]+)/([^/]+?)(?:\.git)?/?$", url)
+    if m and (m[1].endswith("github.com") or "." not in m[1]):
+        return f"{m[2]}/{m[3]}".lower()
+    return None
+
+
+def visibility(name, live):
+    """'public', 'private' or 'unknown', which counts as public everywhere."""
+    path = os.path.join(CACHE, "visibility.json")
+    try:
+        with open(path) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    old = cache.get(name)
+    if old and not live and time.time() - old[1] < 86400:
+        return old[0]
+    try:
+        p = subprocess.run([GH, "api", f"repos/{name}", "--jq", ".visibility"], stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+        v = txt(p.stdout).strip() if p.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        v = ""
+    if v not in ("public", "private", "internal"):
+        return old[0] if old and not live else "unknown"
+    v = "public" if v == "public" else "private"
+    cache[name] = [v, time.time()]
+    os.makedirs(CACHE, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=CACHE)
+    with os.fdopen(fd, "w") as f:
+        json.dump(cache, f)
+    os.replace(tmp, path)
+    return v
+
+
+class Policy:
+    def __init__(self, conf, slugs, public):
+        self.conf, self.slugs, self.public = conf, slugs, public
+        owners = [o.lower() for o in conf.get("owners", [])]
+        self.mine = not slugs or any(s and s.split("/")[0] in owners for s in slugs)
+        self.own_id = any(s and s.split("/")[0] in [o.lower() for o in conf.get("identity_owners", [])] for s in slugs)
+        rs = [v for k, v in conf.get("repo", {}).items() if k.lower() in slugs]
+        self.skip = {x for r in rs for x in r.get("skip", [])}
+        self.strict = any(r.get("strict") for r in rs)
+        self.vendor = tuple(x for r in rs for x in r.get("vendor", []))
+        self.allow = [(a.get("rule"), re.compile(a.get("path", ""), re.I), re.compile(a.get("text", ""), re.I))
+                      for a in conf.get("allow", []) + [a for r in rs for a in r.get("allow", [])]]
+        self.words = words(["words.txt"] + [w for r in rs for w in r.get("words", [])]) if public else []
+
+
+def policy_for(conf, urls, live=False):
+    slugs = [slug(u) for u in urls]
+    public = any(s is None or (s and visibility(s, live) != "private") for s in slugs)
+    return Policy(conf, [s for s in slugs if s], public)
+
+
+def remotes(every=False):
+    """The URLs of the remote this branch is pushed to, or of all of them when that is not clear."""
+    names = txt(git("remote")).split()
+    if not every:
+        b = txt(git("symbolic-ref", "-q", "--short", "HEAD", ok=(0, 1, 128))).strip()
+        for k in (f"branch.{b}.pushRemote", "remote.pushDefault", f"branch.{b}.remote"):
+            v = txt(git("config", "--get", k, ok=(0, 1))).strip()
+            if v in names:
+                names = [v]
+                break
+            if re.search(r"[:/]", v):
+                return [v]
+        else:
+            names = ["origin"] if "origin" in names else names
+    out = set()
+    for r in names:
+        for a in ((), ("--push",)):
+            out |= set(txt(git("remote", "get-url", "--all", *a, r, ok=(0, 2, 128))).split("\n"))
+    return [u for u in out if u]
+
+
+# ---------------------------------------------------------------- the scan
+
+class Scan:
+    def __init__(self, policy):
+        self.p, self.hits, self.notes, self.files, self.lines, self.tag = policy, {}, {}, set(), {}, ""
+
+    def add(self, rule, where, shown="", always=False, note=False):
+        if rule in self.p.skip and not always:
+            return
+        path = re.sub(r"(?: \([a-z ]+\))?(?::\d+)?$", "", where.removeprefix(self.tag))
+        for r, pp, tt in self.p.allow:
+            if (r is None or r == rule) and pp.search(path) and tt.search(shown):
+                return
+        box = self.hits if (always or self.p.public) and not note else self.notes
+        box.setdefault((rule, where), "" if always and rule in SECRET else shown[:80])
+
+    def line(self, where, t, path="", personal=True, private=True):
+        """One line of text. Long lines are checked too, minified files hold keys as well."""
+        for w, r in KEYS:
+            if r.search(t):
+                if any("EXAMPLE" not in m[0] for m in r.finditer(t)):
+                    self.add(w, where, always=True)
+                t = r.sub("[key]", t)
+        if "://" in t:
+            for m in URLCRED.finditer(t):
+                user, pw, host = m.groups()
+                if not (PLACEHOLDER.search(pw) or pw.lower() in (user.lower(), "password", "pass", "secret", "postgres", "root", "admin", "guest")
+                        or re.match(r"(localhost|127\.|0\.0\.0\.0|\[::1\]|db$|host$)", host)):
+                    self.add("password in a URL", where, always=True)
+            if URLTOKEN.search(t):
+                self.add("password in a URL", where, always=True)
+            t = URLTOKEN.sub("://", URLCRED.sub("://", t))  # so that no later rule can print it
+        if NAMED.search(t):
+            for r in (QUOTED,) if CODEFILE.search(path) else (QUOTED, PLAIN):
+                for m in list(r.finditer(t)):
+                    v = m[m.lastindex].rstrip(",;)")
+                    if PLACEHOLDER.search(v) or r is PLAIN and "(" in v or len(v) < 12:
+                        continue
+                    t = t.replace(v, "[value]")
+                    if re.search(r"\d", v) and re.search(r"[A-Za-z]", v) or re.search(r"[!@#$%^&*+=?~]", v):
+                        self.add("password or key", where, always=True, note=bool(TESTFILE.search(path)))
+                    else:
+                        self.add("maybe a password", where, note=True)
+        if not personal or path.startswith(self.p.vendor or "\0"):
+            return
+        for w, r, ok in PERSONAL:
+            if w == "email" and "@" not in t or w == "tailnet name" and ".ts.net" not in t:
+                continue
+            for m in r.finditer(t):
+                if not (ok and ok.match(m[0])):
+                    self.add(w, where, m[0])
+        for r in self.p.words if private else ():
+            m = r.search(t)
+            if m:
+                self.add("private word", where, m[0])
+
+    def text(self, where, t, path=""):
+        for i, l in enumerate(t.split("\n"), 1):
+            if l.strip():
+                self.line(f"{where}:{i}", l, path)
+
+    def name(self, path, where):
+        for w, r in FILES:
+            if r.search(path):
+                self.add(w, where, always=True)
+        self.line(where, path, path)
+        if self.p.public and (BADFILE.search(path) or self.p.strict and STRICTFILE.search(path)):
+            self.add("file type", where, os.path.splitext(path)[1])
+
+    def keys(self, where, b):
+        """Keys inside a file that is not text, also when every second byte is empty."""
+        for w, r in KEYSB:
+            if r.search(b) or r.search(b.replace(b"\0", b"")):
+                self.add(w, where, always=True)
+        runs = re.findall(rb"[\x21-\x7e][\x20-\x7e]{18,}", b) + [w.replace(b"\0", b"") for w in re.findall(rb"(?:[\x20-\x7e]\0){19,}", b)]
+        self.lines.setdefault(where + " (inside the file)", []).extend((where + " (inside the file)", txt(t)) for t in runs)
+
+    def blob(self, path, new, olds, tag=""):
+        """The lines of `new` that are in none of `olds`, and a picture or document as a whole."""
+        self.files.add(path)
+        self.tag, where = tag, tag + path
+        self.name(path, where)
+        m = re.match(rb"version https://git-lfs\S+\noid sha256:([0-9a-f]{64})", new)
+        if m:
+            o = m[1].decode()
+            f = os.path.join(txt(git("rev-parse", "--path-format=absolute", "--git-common-dir")).strip(), "lfs/objects", o[:2], o[2:4], o)
+            try:
+                with open(f, "rb") as h:
+                    new, olds = h.read(MAX + 1), []
+            except OSError:
+                self.add("large file not here, run git lfs fetch", where, always=True)
+                return
+        if len(new) > MAX:
+            self.keys(where, new)
+            self.add("too large to check in full", where, f"over {MAX >> 20}MB")
+            return
+        new, olds = plain(new), [plain(o) for o in olds]
+        if b"\0" in new[:8000] or new[:4] == b"%PDF":
+            if not path.startswith(self.p.vendor or "\0"):
+                self.keys(where, new)
+            if self.p.public:
+                self.binary(path, where, new)
+            return
+        if self.p.public:
+            for k, w in META[:4]:
+                if k in new and path.lower().endswith((".svg", ".xmp")):
+                    self.add("photo metadata", where, w)
+            if re.search(rb"data:image/(?:jpe?g|png|webp|heic);base64,[A-Za-z0-9+/]{2000}", new) and not path.startswith(self.p.vendor or "\0"):
+                self.look(where, new, "embedded picture nobody has looked at yet")
+        old = set()
+        for o in olds:
+            old |= set(o.split(b"\n"))
+        keep = self.lines.setdefault(path, [])
+        for i, l in enumerate(new.split(b"\n"), 1):
+            if l not in old and l.strip():
+                s = txt(l).rstrip("\r")
+                if not path.startswith(self.p.vendor or "\0"):
+                    keep.append((f"{where}:{i}", s))
+                self.line(f"{where}:{i}", s, path)
+
+    def look(self, where, b, what):
+        h = hashlib.sha256(b).hexdigest()
+        try:
+            with open(os.path.join(CONF, "reviewed.txt")) as f:
+                if h in f.read():
+                    return
+        except OSError:
+            pass
+        self.add("not looked at", where, what)
+
+    def binary(self, path, where, b):
+        if path.startswith(self.p.vendor or "\0"):
+            return
+        for k, w in META:
+            if k in b:
+                self.add("photo metadata", where, w)
+        if b[:4] == b"RIFF" and (b"EXIF" in b or b"XMP " in b) or b[4:12] == b"ftypavif" and b"Exif" in b:
+            self.add("photo metadata", where, "camera data")
+        if b[:4] in (b"II*\0", b"MM\0*"):
+            self.add("photo metadata", where, "TIFF, its metadata can not be checked, use PNG")
+        if b[:4] == b"%PDF":
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(b)
+                f.flush()
+                self.text(where + " (page text)", txt(run("pdftotext", "-layout", f.name, "-")))
+                info = txt(run("pdfinfo", "-rawdates", f.name))
+            self.text(where + " (document info)", info)
+            for z in re.findall(r"D:\d{14}([+-]\d\d)", info):
+                if z not in ("+00", "-00"):
+                    self.add("time zone", where, z, note=not self.p.strict)
+            self.look(where, b, "PDF nobody has looked at yet")
+        elif b[:8] == b"\x89PNG\r\n\x1a\n":
+            i = 8
+            while i + 8 <= len(b):
+                n, c = int.from_bytes(b[i:i + 4], "big"), b[i + 4:i + 8]
+                if c in (b"tEXt", b"iTXt", b"zTXt") and not self.p.strict:
+                    self.text(where + " (picture text)", pngtext(c, b[i + 8:i + 8 + n]))
+                elif c not in PNGOK and c != b"eXIf" and self.p.strict:
+                    self.add("photo metadata", where, c.decode("latin1"))
+                i += 12 + n
+            self.look(where, b, "picture nobody has looked at yet")
+        else:
+            c = b[:4 << 20]
+            for t in re.findall(rb"[\x20-\x7e]{8,}", c) + [w.replace(b"\0", b"") for w in re.findall(rb"(?:[\x20-\x7e]\0){8,}", c)]:
+                self.line(where + " (inside the file)", txt(t), path, private=False)
+            self.look(where, b, "file that is not text, nobody has looked at it yet")
+
+    def gitleaks(self, root):
+        """The second opinion on secrets, over the added lines only, with the repository's own rules if it has any."""
+        if not any(self.lines.values()):
+            return
+        with tempfile.TemporaryDirectory(prefix="repo-guard-") as t:
+            src, back, taken = os.path.join(t, "src"), {}, set()
+            for n, (p, ls) in enumerate(self.lines.items()):
+                q = [x for x in re.sub(r"[\0-\x1f]", "_", p).split("/") if x not in ("", ".", "..")] or ["x"]
+                up = {"/".join(q[:k]) for k in range(1, len(q) + 1)}
+                if up & back.keys() or "/".join(q) in taken:  # a file and a folder with the same name, from two commits
+                    q = [f".{n}", *q]
+                    up = {"/".join(q[:k]) for k in range(1, len(q) + 1)}
+                taken |= up
+                back["/".join(q)] = p
+                f = os.path.join(src, *q)
+                os.makedirs(os.path.dirname(f), exist_ok=True)
+                with open(f, "x") as h:
+                    h.write("\n".join(l for _, l in ls) + "\n")
+            cmd = ["gitleaks", "dir", ".", "--no-banner", "--redact", "--exit-code", "3", "-f", "json", "-r", os.path.join(t, "r.json")]
+            own = os.path.join(root, ".gitleaks.toml") if root else ""
+            cmd += ["-c", own] if own and os.path.isfile(own) else ["-c", os.path.join(CONF, "gitleaks.toml")]
+            try:
+                p = subprocess.run(cmd, cwd=src, stdin=subprocess.DEVNULL, capture_output=True)
+            except FileNotFoundError:
+                raise Stop("gitleaks is not installed") from None
+            if p.returncode not in (0, 3):
+                raise Stop("gitleaks failed: " + txt(p.stderr)[-200:])
+            ignored = []
+            if root and os.path.isfile(os.path.join(root, ".gitleaksignore")):
+                with open(os.path.join(root, ".gitleaksignore")) as h:
+                    ignored = [l.strip() for l in h if l.strip() and l[0] != "#"]
+            with open(os.path.join(t, "r.json")) as h:
+                found = json.load(h) or []
+            for x in found:
+                f = back.get(os.path.normpath(x["File"]), x["File"])
+                ls = self.lines.get(f) or [(f, "")]
+                where = ls[min(max(x["StartLine"] - 1, 0), len(ls) - 1)][0]
+                n = where.rsplit(":", 1)[-1]
+                guess = x["RuleID"] in ("generic-api-key", "curl-auth-header", "curl-auth-user") and (TESTFILE.search(f) or f.endswith("(inside the file)"))
+                if any(i.endswith(f"{f}:{x['RuleID']}:{n}") for i in ignored):
+                    continue
+                self.tag = where.split(" ")[0] + " " if re.match(r"[0-9a-f]{8} ", where) else ""
+                self.add("possible secret", where, x["RuleID"], always=True, note=bool(guess))
+
+    def message(self, where, t):
+        self.tag = ""
+        self.text(where, t)
+        self.lines.setdefault(where, []).extend((f"{where}:{i}", l) for i, l in enumerate(t.split("\n"), 1))
+        for l in t.replace("\\r", "").replace("\\n", "\n").splitlines():
+            if AITRAILER.search(l) or self.p.mine and TRAILER.search(l) or self.p.strict and re.search("claude|anthropic", l, re.I):
+                self.add("attribution line", where, l.strip(), always=True)
+
+    def identity(self, where, name, email, zone):
+        c, self.tag = self.p.conf, ""
+        if self.p.own_id and email != c.get("email"):
+            self.add("commit email", where, email + " is not the GitHub noreply address", always=True)
+        if self.p.own_id and name != c.get("name"):
+            self.add("commit name", where, name, always=True)
+        if zone and zone != "+0000" and self.p.public:
+            self.add("time zone", where, f"{zone} hints at the location, put TZ=UTC in front of the command", note=not self.p.strict)
+
+    def report(self, what):
+        out = sys.stderr
+        if self.notes:
+            kinds = {}
+            for (r, w), s in self.notes.items():
+                kinds.setdefault(r, []).append((w, s))
+            why = "public rules" if self.p.public else "private repository"
+            print(f"repo-guard: note, not stopped ({why}): " + ", ".join(
+                f"{r} {len(v)}" + (f" ({v[0][1]})" if r == "time zone" else f" ({v[0][0]})" if r in LOUD else "") for r, v in kinds.items()), file=out)
+        if not self.hits:
+            print(f"repo-guard: {what} clean, {'public' if self.p.public else 'private'} rules", file=out)
+            return 0
+        print(f"repo-guard: {what} STOPPED, {len(self.hits)} problem{'s' * (len(self.hits) > 1)}", file=out)
+        for (r, w), s in sorted(self.hits.items(), key=lambda x: x[0])[:40]:
+            print(f"  {r}: {w}" + (f" -> {s}" if s else ""), file=out)
+        if len(self.hits) > 40:
+            print(f"  and {len(self.hits) - 40} more", file=out)
+        if any(r == "not looked at" for r, _ in self.hits):
+            print("  look at the picture or document, then: repo-guard reviewed FILE", file=out)
+        print("  remove it, then try again. a false alarm goes in the allow list in ~/.config/repo-guard/config.toml", file=out)
+        return 1
+
+
+SECRET = {w for w, _ in KEYS} | {"password in a URL", "password or key"}
+LOUD = {"password or key", "maybe a password", "possible secret", "too large to check in full"}
+
+
+def plain(b):
+    """UTF-16 and UTF-32 text as UTF-8, anything else as it is."""
+    for mark, code in ((b"\xff\xfe\0\0", "utf-32"), (b"\0\0\xfe\xff", "utf-32"), (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if b.startswith(mark):
+            return b.decode(code, "replace").encode("utf8", "replace")
+    return b
+
+
+def pngtext(kind, b):
+    """The words of a PNG text chunk, unpacked when they are packed."""
+    key, _, rest = b.partition(b"\0")
+    try:
+        if kind == b"zTXt":
+            rest = zlib.decompress(rest[1:])
+        elif kind == b"iTXt" and rest[:1] == b"\1":
+            rest = zlib.decompress(rest[2:].split(b"\0", 2)[2])
+    except (zlib.error, IndexError):
+        rest = b"unreadable"
+    return txt(key + b" " + rest.replace(b"\0", b" "))
+
+
+# ---------------------------------------------------------------- reading git
+
+class Blobs:
+    def __init__(self):
+        self.p = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.memo = {}
+
+    def __call__(self, sha):
+        if ZERO.match(sha):
+            return b""
+        if sha in self.memo:
+            return self.memo[sha]
+        self.p.stdin.write(sha.encode() + b"\n")
+        self.p.stdin.flush()
+        head = self.p.stdout.readline().split()
+        if len(head) < 3:
+            raise Stop(f"object {sha[:12]} is missing")
+        b = self.p.stdout.read(int(head[2]))
+        self.p.stdout.read(1)
+        if len(b) < 1 << 20:
+            if len(self.memo) > 400:
+                self.memo.clear()
+            self.memo[sha] = b
+        return b
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait()
+
+
+def raw(tokens):
+    """(commit, old shas, new sha, path) from the -z output of diff-index or diff-tree --stdin."""
+    commit, i = "", 0
+    while i < len(tokens):
+        t = tokens[i].lstrip("\n")
+        i += 1
+        if not t:
+            continue
+        if not t.startswith(":"):
+            commit = t.strip()
+            continue
+        n = len(t) - len(t.lstrip(":"))
+        f = t[n:].split(" ")
+        modes, shas, path = f[:n + 1], f[n + 1:2 * n + 2], tokens[i]
+        i += 1
+        if ZERO.match(shas[-1]) or modes[-1] == "160000":
+            continue
+        yield commit, [o for o, m in zip(shas[:-1], modes) if m not in ("000000", "160000")], shas[-1], path
+
+
+def decode(b):
+    return b.decode("utf8", "surrogateescape").split("\0")
+
+
+def show(p):
+    return p.encode("utf8", "surrogateescape").decode("utf8", "replace")
+
+
+def top():
+    return txt(git("rev-parse", "--show-toplevel", ok=(0, 128))).strip()
+
+
+def merging():
+    """The blobs of the branches being merged. Their commits were checked when they were made or are published."""
+    d = txt(git("rev-parse", "--git-dir")).strip()
+    heads = {k[8:] for k in os.environ if re.match(r"GITHEAD_[0-9a-f]{40,}$", k)}
+    if os.path.isfile(os.path.join(d, "MERGE_HEAD")):
+        with open(os.path.join(d, "MERGE_HEAD")) as f:
+            heads |= set(f.read().split())
+    out = {}
+    for h in heads:
+        for e in decode(git("ls-tree", "-r", "-z", "--full-tree", h)):
+            if e:
+                a, p = e.split("\t", 1)
+                if a.split()[1] == "blob":
+                    out.setdefault(p, []).append(a.split()[2])
+    return out
+
+
+def staged(s):
+    base = "HEAD" if quiet("git", "rev-parse", "-q", "--verify", "HEAD") else txt(git("hash-object", "-t", "tree", "/dev/null")).strip()
+    get, theirs = Blobs(), merging()
+    for _, olds, new, path in raw(decode(git("diff-index", "--cached", "--raw", "-r", "-z", "--no-renames", "--no-abbrev", base))):
+        olds += theirs.get(path, [])
+        if new not in olds:
+            s.blob(show(path), get(new), [get(o) for o in olds])
+    get.close()
+    s.gitleaks(top())
+    for v in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+        m = re.match(r"(.*) <(.*)> \d+ (\S+)", txt(git("var", v)))
+        s.identity("next commit", *m.groups())
+
+
+def published(url):
+    """Every commit and tag the repository at this address has now, asked from there. Local copies can be wrong."""
+    shas = sorted({l.split("\t")[0] for l in txt(git("ls-remote", "--quiet", "--", url)).splitlines() if "\t" in l})
+    known = txt(git("cat-file", "--batch-check=%(objectname) %(objecttype)", data="".join(x + "\n" for x in shas).encode())).splitlines()
+    return [k.split()[0] for k in known if k.endswith((" commit", " tag"))], shas
+
+
+def commits(s, want, have=()):
+    """Every commit in the range: its added lines, its message and who made it."""
+    ids = git("rev-list", "--stdin", data="".join([w + "\n" for w in want] + [f"^{h}\n" for h in have]).encode())
+    n = len(ids.split())
+    if not n:
+        return 0
+    get = Blobs()
+    for c, olds, new, path in raw(decode(git("diff-tree", "--stdin", "-r", "-c", "--root", "--raw", "-z", "--no-renames", "--no-abbrev", data=ids))):
+        if new in olds:
+            continue
+        s.blob(show(path), get(new), [get(o) for o in olds], f"{c[:8]} ")
+    get.close()
+    g = "%G?" if s.p.strict else "-"
+    f = txt(git("log", "--no-walk=unsorted", "--stdin", "-z", f"--format=%h%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00{g}%x00%B", "--date=format:%z", data=ids)).split("\0")
+    if len(f) != 9 * n + 1:
+        raise Stop("could not read the commit messages")
+    for i in range(n):
+        h, an, ae, ad, cn, ce, cd, sig, body = f[9 * i:9 * i + 9]
+        if cn != "GitHub":  # a merge made on the website
+            s.identity(f"{h} author", an, ae, ad)
+            s.identity(f"{h} committer", cn, ce, cd)
+        s.message(f"{h} message", body)
+        if sig == "N":
+            s.add("not signed", h, always=True)
+    return n
+
+
+def everything(s):
+    """The whole history, with what GitHub has and this folder does not."""
+    if txt(git("rev-parse", "--is-shallow-repository")).strip() == "true":
+        raise Stop("this copy has only part of the history, run: git fetch --unshallow")
+    want = ["--all"]
+    for u in remotes(every=True):
+        have, shas = published(u)
+        if len(have) < len(shas):
+            raise Stop("GitHub has commits that are not here, run: git fetch origin --tags '+refs/heads/*:refs/remotes/origin/*' '+refs/pull/*:refs/remotes/origin/pull/*'")
+        want += have
+    n = commits(s, want)
+    for l in txt(git("for-each-ref", "--format=%(objecttype) %(objectname) %(refname)")).splitlines():
+        kind, sha, ref = l.split(" ", 2)
+        s.line("branch or tag name", ref)
+        if kind == "tag":
+            tag(s, sha, ref)
+    return n
+
+
+def tag(s, sha, ref):
+    head, _, body = txt(git("cat-file", "tag", sha)).partition("\n\n")
+    where = f"tag {ref.split('/')[-1]}"
+    m = re.search(r"^tagger (.*) <(.*)> \d+ (\S+)$", head, re.M)
+    if m:
+        s.identity(where, *m.groups())
+    s.message(where, re.split(r"^-----BEGIN (?:SSH|PGP) SIG", body, maxsplit=1, flags=re.M)[0])
+
+
+# ---------------------------------------------------------------- git hooks
+
+def hook(event, args):
+    conf = settings()
+    if event in ("pre-commit", "pre-merge-commit"):
+        s = Scan(policy_for(conf, remotes()))
+        staged(s)
+        return s.report(f"{len(s.files)} file{'s' * (len(s.files) != 1)}")
+    if event == "commit-msg":
+        with open(args[0], encoding="utf8", errors="replace") as f:
+            t = re.split(r"^. -+ >8 -+$", f.read(), maxsplit=1, flags=re.M)[0]
+        s = Scan(policy_for(conf, remotes()))
+        for i, l in enumerate(t.split("\n"), 1):
+            if l.startswith("#"):  # git may keep these lines or drop them, and they list file names
+                s.line(f"message:{i}", l, personal=False)
+        s.message("message", re.sub(r"^#.*", "", t, flags=re.M))
+        s.gitleaks(top())
+        return s.report("message") if s.hits else 0
+    if event == "pre-push":
+        url = args[1]
+        s, n = Scan(policy_for(conf, [url], live=True)), 0
+        refs = [l.split(" ") for l in sys.stdin.read().splitlines()]
+        refs = [(sha, rref) for _, sha, rref, _ in refs if not ZERO.match(sha)]
+        if refs:
+            have = published(url)[0]
+            for u in remotes(every=True):  # what a public repository already shows is not news
+                x = slug(u)
+                if x and x not in (slug(url), *s.p.slugs) and visibility(x, True) == "public":
+                    try:
+                        have += published(u)[0]
+                    except Stop:
+                        pass
+            for sha, rref in refs:
+                s.line("branch or tag name", rref)
+                if not quiet("git", "rev-parse", "-q", "--verify", sha + "^{commit}"):
+                    raise Stop(f"{rref} is not a commit, only commits and tags of commits can be checked")
+                if sha not in have and txt(git("cat-file", "-t", sha)).strip() == "tag":
+                    tag(s, sha, rref)
+            n = commits(s, [sha for sha, _ in refs], have)
+        s.gitleaks(top())
+        return s.report(f"{n} commit{'s' * (n != 1)}")
+    raise Stop(f"unknown event {event}")
+
+
+def history():
+    s = Scan(Policy(settings(), [x for x in map(slug, remotes(every=True)) if x], True))
+    n = everything(s)
+    s.gitleaks(top())
+    return s.report(f"history of {n} commits")
+
+
+def reviewed(files):
+    lines = []
+    for f in files:
+        with open(f, "rb") as h:
+            lines.append(f"{hashlib.sha256(h.read()).hexdigest()}  {os.path.basename(f)}\n")
+    with open(os.path.join(CONF, "reviewed.txt"), "a") as h:
+        h.writelines(lines)
+    print(f"repo-guard: {len(files)} recorded")
+    return 0
+
+
+def status():
+    bad = 0
+    for e in ("pre-commit", "pre-merge-commit", "commit-msg", "pre-push"):
+        on = f"repo-guard-{e}" in txt(git("hook", "list", e, ok=(0, 1)))
+        bad |= not on
+        print(f"{e}: {'on' if on else 'OFF'}")
+    link = subprocess.run(["sh", "-c", "command -v gh"], capture_output=True, text=True).stdout.strip()
+    print("gh:", "on" if os.path.realpath(link) == os.path.realpath(__file__) else f"OFF ({link})")
+    p = policy_for(settings(), remotes())
+    print("repository:", ", ".join(p.slugs) or "no GitHub remote", "| rules:", "public" if p.public else "private", "strict" if p.strict else "")
+    return bad
+
+
+# ---------------------------------------------------------------- gh
+
+# nothing here publishes text or files. every command that is not listed is checked
+LOCAL = {"", "auth", "completion", "config", "alias", "extension", "search", "browse", "cache", "run", "status", "org", "attestation",
+         "event", "licenses", "ruleset", "gpg-key", "ssh-key", "secret", "variable", "codespace", "copilot", "help", "version", "co", "skill"}
+READS = {"", "view", "list", "ls", "status", "checks", "diff", "clone", "checkout", "co", "download", "delete", "delete-asset", "lock", "unlock",
+         "pin", "unpin", "ready", "update-branch", "sync", "archive", "unarchive", "set-default", "verify", "verify-asset", "develop",
+         "disable", "enable", "mark-template", "gitignore", "license", "read-dir", "read-file", "autolink", "deploy-key", "transfer",
+         "field-list", "field-delete", "item-list", "item-delete", "item-archive"}
+# the short flags that take a value, from the help text of gh 2.108
+SHORT = {"pr create": "aBbFHlmprTtR", "pr edit": "BbFmtR", "pr merge": "AbFtR", "pr revert": "bFtR", "issue create": "abFlmpTtR", "issue edit": "bFmtR",
+         "issue close": "crR", "pr close": "cR", "pr reopen": "cR", "issue reopen": "cR", "release create": "nFtR", "release edit": "nFtR",
+         "gist create": "df", "gist edit": "adfr", "repo create": "dghlrstp", "repo edit": "dh", "label create": "cdR", "label edit": "cdnR",
+         "discussion create": "bFclRt", "discussion edit": "bFcRt", "workflow run": "FfrR", "agent-task create": "baFR", "api": "FHqXpft"}
+LONG = set("""add add-assignee add-blocked-by add-blocking add-label add-project add-reviewer add-sub-issue add-topic assignee attach author-email base
+blocked-by blocking body body-file cache category color custom-agent data-type date default-branch desc description discussion-category duplicate-of field
+field-id filename fork-name format from-file gitignore hash-algorithm head header homepage hostname id input iteration-id jq label license match-head-commit
+method milestone name notes notes-file notes-start-tag number org owner parent preview project project-id raw-field readme reason recover ref remote-name
+remove remove-assignee remove-blocked-by remove-blocking remove-label remove-project remove-reviewer remove-sub-issue remove-topic repo restore-version reviewer
+single-select-option-id single-select-options source source-owner squash-merge-commit-message subject tag target target-owner team text title type url
+value visibility""".split())
+FILEFLAG = {"--body-file", "--notes-file", "--input", "--from-file", "--recover", "--attach"}
+STDIN = {"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
+
+
+def parse(args):
+    """The plain words and the (flag, value) pairs, read the way gh reads them."""
+    plainw, opts, i = [], [], 0
+    while i < len(args):
+        a, key = args[i], " ".join(plainw[:1 if plainw[:1] == ["api"] else 2]).replace(" new", " create")
+        following = args[i + 1] if i + 1 < len(args) else None
+        if a == "--":
+            plainw += args[i + 1:]
+            break
+        if a.startswith("--"):
+            n, eq, v = a[2:].partition("=")
+            takes = n in LONG or n == "comment" and key != "pr review" or n in ("remote", "template") and key.endswith("create")
+            if not eq and takes:
+                v, i = following, i + 1
+            opts.append(("--" + n, v if eq or takes else None))
+        elif len(a) > 1 and a[0] == "-":
+            for k, c in enumerate(a[1:], 2):
+                if c not in SHORT.get(key, "bFR"):
+                    opts.append(("-" + c, None))
+                    continue
+                v = a[k:]
+                if not v:
+                    v, i = following, i + 1
+                opts.append(("-" + c, v[1:] if v and v[0] == "=" and len(v) > 1 and a[k:] else v))
+                break
+        else:
+            plainw.append(a)
+        i += 1
+    return plainw, opts
+
+
+def target(t, conf):
+    """owner/name from owner/name, a bare name, host/owner/name or a link. None when it is not on github.com."""
+    t = re.sub(r"^(?:https?://|ssh://)?(?:[^@/]*@)?(?:www\.|api\.)?github\.com[/:]", "", t.strip(), flags=re.I)
+    t = re.sub(r"^/?repos/", "", t)
+    p = re.sub(r"[?#].*", "", t).strip("/").split("/")
+    if "://" in t or not all(re.match(r"[\w.-]+$", x) for x in p[:2]):
+        return None
+    if len(p) == 1:
+        return f"{conf.get('name')}/{p[0]}".lower()
+    if "." in p[0]:  # another host in front
+        return None
+    return f"{p[0]}/{p[1].removesuffix('.git')}".lower()
+
+
+def gh(args):
+    code = gh_check(args)
+    if code:
+        return code
+    sys.stdout.flush()
+    os.execv(GH, ["gh", *args])
+
+
+OPENING = re.compile(r"visibility[\"']?\s*[=:]\s*[\"']?public|private[\"']?\s*[=:]\s*[\"']?false", re.I)
+
+
+def gh_check(args):
+    if args[-1:] in (["-h"], ["--help"]) and len(args) <= 3 and not any(a[0:1] == "-" for a in args[:-1]):
+        return 0
+    words2, opts = parse(args)
+    group, sub = (words2 + ["", ""])[:2]
+    api, rest = group == "api", words2[1:] if group == "api" else words2[2:]
+    if sub == "artifact" and rest[:1] and rest[0] not in ("create", "new", "edit"):
+        return 0
+    value = lambda *names: next((v for f, v in opts if f in names and v is not None), None)
+    if api:
+        method = value("-X", "--method") or ""
+        writes = any(f in ("-f", "-F", "--field", "--raw-field", "--input") for f, _ in opts)
+        if method.upper() in ("GET", "HEAD") or not (method or writes):
+            return 0
+    elif group in LOCAL or sub in READS:
+        return 0
+    conf = settings()
+    here = [slug(u) for u in remotes(every=True)] if quiet("git", "rev-parse", "--git-dir") else []
+
+    # which repositories this can reach. one that is public, unknown or not clear means the public rules
+    named = [v for f, v in opts if f in ("-R", "--repo") and v] or ([os.environ["GH_REPO"]] if os.environ.get("GH_REPO") else [])
+    named += [w for w in rest if re.match(r"https?://", w)] if not api else []
+    if group == "repo" and rest and rest[0] not in named:
+        named.append(rest[0])
+    if api:
+        ends = [w for w in rest if re.match(r"(?:https?://api\.github\.com)?/?repos/[^/]+/[^/]+", w)]
+        if not (ends and re.search(r"repos/(?:\{|:)owner", ends[0])):  # else the folder or GH_REPO decides
+            named = ends
+        clear = bool(ends)
+    else:
+        clear = group not in ("gist", "project")
+    names = [target(n, conf) for n in named] if named else here if clear else []
+    names = [n for n in names if n != ""]
+    settable = api and bool(rest) and bool(re.match(r"(?:https?://api\.github\.com)?/?repos/[^/]+/[^/?]+(?:/generate)?/?$", rest[0]))
+    creating = group == "repo" and sub in ("create", "new")
+    opening = group == "repo" and (value("--visibility") or "").lower() == "public" or creating and any(f == "--public" and v != "false" for f, v in opts) \
+        or api and settable and any(OPENING.search(v or "") for _, v in opts)
+    public = opening or not clear or not names or None in names
+    if not public and not creating:
+        public = any(visibility(n, True) != "private" for n in names)
+    s = Scan(Policy(conf, [n for n in names if n], public))
+    s.p.mine = s.p.mine or not s.p.slugs
+
+    def read(f, upload):
+        nonlocal opening
+        if f in STDIN:
+            b = sys.stdin.buffer.read()
+            t = tempfile.TemporaryFile()
+            t.write(b)
+            t.seek(0)
+            os.dup2(t.fileno(), 0)  # gh reads the same text again
+            f = "text from the pipe"
+        else:
+            if not os.path.isfile(f):
+                f = f.rsplit("#", 1)[0] if upload and os.path.isfile(f.rsplit("#", 1)[0]) else f.split("#")[0] if upload else f
+            if not os.path.isfile(f):
+                raise Stop(f"{f} is not a plain file that can be read here, save it to a file first")
+            with open(f, "rb") as h:
+                b = h.read(MAX + 1)
+        if upload:
+            s.blob(os.path.basename(f), b, [])
+        else:
+            s.message(os.path.basename(f), txt(plain(b)))
+            opening = opening or settable and bool(OPENING.search(txt(b)))
+
+    uploads = group == "gist" and sub in ("create", "new", "edit") or group == "release" and sub in ("create", "new", "upload")
+    files = rest if group == "gist" and sub != "edit" else rest[1:] if uploads else []
+    if sub == "artifact" and rest[:1] in (["create"], ["new"]):
+        files = [w for w in rest[2:] if not re.match(r"https?://", w)]
+    for f, v in opts:
+        if v is None or f in ("-R", "--repo"):
+            continue
+        s.message(f"gh {f}", v)
+        if f in FILEFLAG or f == "-F" and not api and group != "workflow" or group == "gist" and f in ("-a", "--add"):
+            read(v, f == "--attach" or group == "gist")
+        elif (api or group == "workflow") and f in ("-F", "--field") and re.search(r"(?:^|=)@", v):
+            read(re.split(r"(?:^|=)@", v, maxsplit=1)[1], False)
+        elif f in ("-T", "--template") and not creating and os.path.isfile(v):
+            read(v, False)
+    for w in rest:
+        if w not in files or not os.path.isfile(w):
+            s.message("gh text", w)
+    for w in files:
+        read(w, True)
+    if group == "gist" and sub in ("create", "new") and not files and not sys.stdin.isatty():
+        read("-", True)
+
+    note = "issues, pull requests, releases, the wiki and action logs become public too, and they are not checked"
+    if opening:
+        s.p.public = True
+        s.p.words = s.p.words or words(["words.txt"])
+        copy = value("-p", "--template") if creating else named[0] if settable and "/generate" in rest[0] and named else None
+        creating = creating or bool(copy)
+        if copy and visibility(target(copy, conf) or "", True) != "public":
+            raise Stop(f"{copy} is not public, and its content would be copied into a public repository")
+        source = value("-s", "--source") if creating else None
+        if source:
+            os.chdir(os.path.expanduser(source))
+        elif not creating and (not names or not here or any(n not in here for n in names)):
+            raise Stop(f"{', '.join(n or 'a repository' for n in names) or 'a repository'} would become public. run this inside its folder so the whole history can be checked")
+        if source or not creating:
+            s.p.strict = False
+            everything(s)
+            print(f"repo-guard: {note}", file=sys.stderr)
+    s.gitleaks(top() if s.files and opening else None)
+    return s.report("gh command") if s.hits else 0
+
+
+def main():
+    a = sys.argv[1:]
+    if os.path.basename(sys.argv[0]) == "gh":
+        return gh(a)
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if a[0] == "hook" and len(a) > 1:
+        return hook(a[1], a[2:])
+    if a[0] == "gh":
+        return gh(a[1:])
+    if a[0] == "reviewed" and len(a) > 1:
+        return reviewed(a[1:])
+    if a[0] in ("history", "status") and len(a) == 1:
+        return {"history": history, "status": status}[a[0]]()
+    raise Stop("unknown command, see repo-guard --help")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Stop as e:
+        print(f"repo-guard: STOPPED, could not check: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as e:  # fail closed, a crash must never let anything through
+        t = e.__traceback__
+        while t:
+            line, t = t.tb_lineno, t.tb_next
+        print(f"repo-guard: STOPPED, could not check: {type(e).__name__}: {e} (line {line})", file=sys.stderr)
+        sys.exit(1)

@@ -200,3 +200,5 @@ __pycache__/
 .local/lib/*
 !.local/lib/desktop-guard/
 !.local/bin/desktop-guard
+!.local/bin/repo-guard
+!.local/bin/gh

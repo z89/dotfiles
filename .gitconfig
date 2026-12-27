@@ -30,3 +30,16 @@
 	path = ~/.config/git/matixau
 [includeIf "hasconfig:remote.*.url:https://github.com/matixau/**"]
 	path = ~/.config/git/matixau
+# one privacy and secret scan for every repository, settings are in ~/.config/repo-guard
+[hook "repo-guard-pre-commit"]
+	event = pre-commit
+	command = ~/.local/bin/repo-guard hook pre-commit
+[hook "repo-guard-pre-merge-commit"]
+	event = pre-merge-commit
+	command = ~/.local/bin/repo-guard hook pre-merge-commit
+[hook "repo-guard-commit-msg"]
+	event = commit-msg
+	command = ~/.local/bin/repo-guard hook commit-msg
+[hook "repo-guard-pre-push"]
+	event = pre-push
+	command = ~/.local/bin/repo-guard hook pre-push
