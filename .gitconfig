@@ -25,11 +25,9 @@
 [credential "https://gist.github.com"]
 	helper = 
 	helper = !/usr/bin/gh auth git-credential
-# work repos only, the file is not tracked
-[includeIf "hasconfig:remote.*.url:git@github.com:matixau/**"]
-	path = ~/.config/git/matixau
-[includeIf "hasconfig:remote.*.url:https://github.com/matixau/**"]
-	path = ~/.config/git/matixau
+# settings for this machine only, the file is not tracked
+[include]
+	path = ~/.config/git/local
 # one privacy and secret scan for every repository, settings are in ~/.config/repo-guard
 [hook "repo-guard-pre-commit"]
 	event = pre-commit

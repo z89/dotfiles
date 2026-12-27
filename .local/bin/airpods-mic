@@ -13,7 +13,12 @@
 
 set -uo pipefail
 
-MAC="${AIRPODS_MAC:-BC:80:4E:DA:E8:5B}"
+# the address stays out of this file, it is one line in ~/.config/airpods-mic
+MAC="${AIRPODS_MAC:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/airpods-mic" 2>/dev/null)}"
+if [ -z "$MAC" ]; then
+    echo "no address in ~/.config/airpods-mic" >&2
+    exit 1
+fi
 CARD="bluez_card.${MAC//:/_}"
 HQ_PROFILE="a2dp-sink"
 MIC_PROFILE="headset-head-unit"
