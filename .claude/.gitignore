@@ -34,4 +34,4 @@ hooks/tests/
 hooks/README.md
 !agents/
 !agents/**
-!statusline.sh
+!statusline.py
